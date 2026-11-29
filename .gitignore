@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Secrets and local state
+.env
+client_secret*.json
+token.json
+*.sqlite3

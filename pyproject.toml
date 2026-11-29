@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calendar-sync"
+version = "0.1.0"
+description = "Two-way sync between Google Calendar and a Synology Calendar (CalDAV) server"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-api-python-client>=2.100",
+    "google-auth>=2.20",
+    "google-auth-oauthlib>=1.0",
+    "caldav>=3.0",
+    "icalendar>=5.0",
+    "python-dotenv>=1.0",
+    "requests>=2.28",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+calendar-sync = "calendar_sync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["calendar_sync*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
