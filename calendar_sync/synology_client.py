@@ -143,19 +143,53 @@ class SynologyCalendarClient:
                     CalDAVObject(href=href, etag=obj.etag or source.etag, data=source.data)
                 )
         else:
+            # A sync-collection REPORT returns only ETags, so the changed
+            # payloads have to be fetched separately.  Do it in one
+            # calendar-multiget REPORT: loading the objects one by one costs a
+            # round trip per object and dominates the runtime of a large delta
+            # (minutes on a slow NAS).
+            pending = [obj for obj in candidates if not obj.data]
+            fetched: dict[str, CalDAVObject] | None = {} if pending else None
+            if pending:
+                try:
+                    fetched = {}
+                    for loaded in self.calendar.multiget([obj.url for obj in pending]):
+                        if not loaded.data:
+                            continue
+                        href = _canonical_href(loaded.url)
+                        fetched[href] = CalDAVObject(
+                            href=href, etag=loaded.etag, data=loaded.data
+                        )
+                except Exception as exc:
+                    log.debug(
+                        "Synology multiget failed (%s); loading objects individually", exc
+                    )
+                    fetched = None
+
             for obj in candidates:
-                data = obj.data
-                if not data:
-                    try:
-                        obj.load()
-                    except NotFoundError:
-                        deleted.add(_canonical_href(obj.url))
-                        continue
-                    data = obj.data
-                if not data:
-                    log.debug("Skipping Synology object without data: %s", _canonical_href(obj.url))
+                href = _canonical_href(obj.url)
+                if obj.data:
+                    events.append(CalDAVObject(href=href, etag=obj.etag, data=obj.data))
                     continue
-                events.append(CalDAVObject(href=_canonical_href(obj.url), etag=obj.etag, data=data))
+                loaded = fetched.get(href) if fetched is not None else None
+                if loaded is not None:
+                    events.append(
+                        CalDAVObject(href=href, etag=obj.etag or loaded.etag, data=loaded.data)
+                    )
+                    continue
+                if fetched is not None:
+                    # Absent from the multiget reply: deleted since the REPORT.
+                    deleted.add(href)
+                    continue
+                try:
+                    obj.load()
+                except NotFoundError:
+                    deleted.add(href)
+                    continue
+                if not obj.data:
+                    log.debug("Skipping Synology object without data: %s", href)
+                    continue
+                events.append(CalDAVObject(href=href, etag=obj.etag, data=obj.data))
 
         return SynologyDelta(events=events, deleted_hrefs=deleted, sync_token=token, full=full)
 
