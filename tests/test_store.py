@@ -21,6 +21,20 @@ def test_commit_and_reload_roundtrip(tmp_path):
         assert store.get_tokens() == {"google": None, "synology": None}
 
 
+def test_synology_calendar_cache_roundtrip(tmp_path):
+    with Store(tmp_path / "state.sqlite3") as store:
+        assert store.get_synology_calendar_href("my calendar") is None
+
+        store.commit({}, "gt", "st", synology_calendar=("my calendar", "https://nas/cal/x/"))
+        assert store.get_synology_calendar_href("my calendar") == "https://nas/cal/x/"
+        assert store.get_synology_calendar_href("other calendar") is None
+        assert store.get_tokens() == {"google": "gt", "synology": "st"}
+
+        # A later commit without the optional argument leaves the cache alone.
+        store.commit({}, "gt2", "st2")
+        assert store.get_synology_calendar_href("my calendar") == "https://nas/cal/x/"
+
+
 def test_status_counts(tmp_path):
     with Store(tmp_path / "state.sqlite3") as store:
         store.commit(

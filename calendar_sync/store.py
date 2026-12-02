@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 """
 
+# Cache of the Synology calendar the config name resolved to, so later runs can
+# skip the CalDAV principal enumeration. Stored as a name/href pair: a config
+# rename must trigger fresh enumeration instead of reusing the old calendar.
+_SYNOLOGY_NAME_KEY = "synology_calendar_name"
+_SYNOLOGY_HREF_KEY = "synology_calendar_href"
+
 
 @dataclass
 class EventRow:
@@ -92,11 +98,32 @@ class Store:
                 tokens[record["side"]] = record["token"]
         return tokens
 
+    def get_synology_calendar_href(self, expected_name: str) -> str | None:
+        """Return the cached calendar address when it belongs to this name."""
+        record = self._conn.execute(
+            "SELECT token FROM sync_state WHERE side = ?", (_SYNOLOGY_NAME_KEY,)
+        ).fetchone()
+        if record is None or record["token"] != expected_name:
+            return None
+        record = self._conn.execute(
+            "SELECT token FROM sync_state WHERE side = ?", (_SYNOLOGY_HREF_KEY,)
+        ).fetchone()
+        return record["token"] if record is not None else None
+
+    def _set_state(self, key: str, value: str | None) -> None:
+        self._conn.execute(
+            "INSERT INTO sync_state (side, token) VALUES (?, ?) "
+            "ON CONFLICT(side) DO UPDATE SET token = excluded.token",
+            (key, value),
+        )
+
     def commit(
         self,
         rows: dict[str, EventRow],
         google_token: str | None,
         synology_token: str | None,
+        *,
+        synology_calendar: tuple[str, str] | None = None,
     ) -> None:
         """Atomically replace the event map and advance the sync tokens."""
         with self._conn:
@@ -109,16 +136,12 @@ class Store:
                     for row in rows.values()
                 ],
             )
-            self._conn.execute(
-                "INSERT INTO sync_state (side, token) VALUES ('google', ?) "
-                "ON CONFLICT(side) DO UPDATE SET token = excluded.token",
-                (google_token,),
-            )
-            self._conn.execute(
-                "INSERT INTO sync_state (side, token) VALUES ('synology', ?) "
-                "ON CONFLICT(side) DO UPDATE SET token = excluded.token",
-                (synology_token,),
-            )
+            self._set_state("google", google_token)
+            self._set_state("synology", synology_token)
+            if synology_calendar is not None:
+                name, href = synology_calendar
+                self._set_state(_SYNOLOGY_NAME_KEY, name)
+                self._set_state(_SYNOLOGY_HREF_KEY, href)
 
     def status(self) -> dict:
         tokens = self.get_tokens()

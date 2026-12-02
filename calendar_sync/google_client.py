@@ -12,6 +12,7 @@ from datetime import date, datetime, timezone
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import MAX_BATCH_LIMIT
 
 from .config import Config
 from .converter import (
@@ -100,9 +101,71 @@ class GoogleCalendarClient:
             events = []
         if not any(not event.get("recurringEventId") for event in events):
             log.debug("iCalUID lookup returned no master for %s; scanning full list", uid)
-            all_events, _ = self._list_events(showDeleted=True)
-            events = [event for event in all_events if event.get("iCalUID") == uid]
+            events = self._full_scan_for_uid(uid)
         return events
+
+    def _full_scan_for_uid(self, uid: str) -> list[dict]:
+        all_events, _ = self._list_events(showDeleted=True)
+        return [event for event in all_events if event.get("iCalUID") == uid]
+
+    def get_groups_by_uids(self, uids: list[str]) -> dict[str, list[dict]]:
+        """Fetch the master and exceptions of many logical events at once.
+
+        Uses Google's batch endpoint so that a run with many changed events
+        costs one HTTP round trip (per 1000 UIDs) instead of one per UID.
+        Per-item errors are delivered to the batch callback; after the batch
+        completes the first failing UID in ``uids`` order is raised, matching
+        the serial behavior of :meth:`get_group_by_uid`.  Items whose response
+        needs pagination or lacks a master fall back to the serial path.
+        """
+        results: dict[str, list[dict]] = {}
+        failures: dict[str, HttpError] = {}
+        serial_uids: set[str] = set()
+
+        for start in range(0, len(uids), MAX_BATCH_LIMIT):
+            chunk = uids[start : start + MAX_BATCH_LIMIT]
+
+            def collect(request_id, response, exception, chunk=chunk):
+                uid = chunk[int(request_id)]
+                if exception is not None:
+                    if getattr(getattr(exception, "resp", None), "status", None) == 400:
+                        results[uid] = []
+                    else:
+                        failures[uid] = exception
+                elif response is None or response.get("nextPageToken"):
+                    serial_uids.add(uid)
+                else:
+                    results[uid] = response.get("items", [])
+
+            batch = self._service.new_batch_http_request()
+            for index, uid in enumerate(chunk):
+                batch.add(
+                    self._service.events().list(
+                        calendarId=self.calendar_id,
+                        singleEvents=False,
+                        maxResults=_PAGE_SIZE,
+                        iCalUID=uid,
+                        showDeleted=True,
+                    ),
+                    callback=collect,
+                    request_id=str(index),
+                )
+            batch.execute()
+
+        if failures:
+            first = next(uid for uid in uids if uid in failures)
+            raise failures[first]
+
+        for uid in serial_uids:
+            results[uid] = self.get_group_by_uid(uid)
+
+        for uid in uids:
+            if uid in serial_uids:
+                continue
+            if not any(not event.get("recurringEventId") for event in results[uid]):
+                log.debug("iCalUID lookup returned no master for %s; scanning full list", uid)
+                results[uid] = self._full_scan_for_uid(uid)
+        return results
 
     def get_event(self, event_id: str) -> dict | None:
         try:

@@ -7,7 +7,7 @@ import logging
 import sys
 
 from .config import Config, ConfigError, load_config
-from .engine import SyncEngine, SyncStats
+from .engine import SyncEngine, SyncError, SyncStats
 from .google_auth import GoogleAuthError, run_oauth_flow
 from .google_client import GoogleCalendarClient
 from .store import Store
@@ -92,9 +92,12 @@ def _cmd_status(config: Config) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace, config: Config) -> int:
-    google = GoogleCalendarClient.from_config(config)
-    synology = SynologyCalendarClient.from_config(config)
     with Store(config.db_path) as store:
+        google = GoogleCalendarClient.from_config(config)
+        cached_href = store.get_synology_calendar_href(
+            config.synology_calendar.strip().lower()
+        )
+        synology = SynologyCalendarClient.from_config(config, cached_href=cached_href)
         engine = SyncEngine(google, synology, store, dry_run=args.dry_run)
         stats = engine.run(full=args.full)
     print(_format_summary(stats))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -168,6 +169,59 @@ def test_synology_created_event_round_trips_to_google_without_duplicates(env):
     assert len(google.by_uid("s1@synology.org")) == 1
     assert run(env).changes == 0
     assert len(google.by_uid("s1@synology.org")) == 1
+
+
+# ---------------------------------------------------------------------------
+# batched reads
+# ---------------------------------------------------------------------------
+
+def test_many_google_edits_are_fetched_in_one_batch(env):
+    google, synology, _ = env
+    uids = [f"g{i}@google.com" for i in range(12)]
+    for index, uid in enumerate(uids):
+        google.add(timed_google_event(uid, f"Event {index}"))
+    run(env)
+    assert google.batch_calls == 0  # the initial full listing needs no lookups
+
+    for index, uid in enumerate(uids):
+        google.update(google_id_for(google, uid), summary=f"Edited {index}")
+    google.batch_calls = 0
+    google.group_calls = 0
+    stats = run(env)
+    assert stats.updated_synology == 12
+    assert google.batch_calls == 1
+    assert google.group_calls == 0  # no serial per-UID lookups in the view build
+
+    assert run(env).changes == 0
+
+
+# ---------------------------------------------------------------------------
+# concurrent fetches
+# ---------------------------------------------------------------------------
+
+def test_side_fetches_run_concurrently(env):
+    google, synology, _ = env
+    # Both fetches must be in flight at the same time; a serial run would
+    # time out the barrier and fail the test.
+    barrier = threading.Barrier(2, timeout=2)
+    google_fetch = google.fetch_changes
+    synology_fetch = synology.fetch_changes
+    reached: list[str] = []
+
+    def concurrent_google_fetch(token):
+        reached.append("google")
+        barrier.wait()
+        return google_fetch(token)
+
+    def concurrent_synology_fetch(token):
+        reached.append("synology")
+        barrier.wait()
+        return synology_fetch(token)
+
+    google.fetch_changes = concurrent_google_fetch
+    synology.fetch_changes = concurrent_synology_fetch
+    run(env)
+    assert set(reached) == {"google", "synology"}
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +499,54 @@ def test_crash_after_create_is_recovered_without_duplicates(env):
     assert len(synology.resources) == 1
     assert len(google.by_uid("g1@google.com")) == 1
     assert run(env).changes == 0
+
+
+def test_fetch_failure_propagates_and_commits_nothing(env):
+    google, synology, store = env
+    google.add(timed_google_event("g1@google.com", "Important"))
+
+    def failing_fetch(token):
+        raise RuntimeError("simulated Google fetch failure")
+
+    google.fetch_changes = failing_fetch
+    with pytest.raises(RuntimeError, match="simulated Google fetch failure"):
+        run(env)
+    assert store.load_rows() == {}
+
+
+def test_google_view_fetch_failure_aborts_run_and_commits_nothing(env):
+    google, synology, store = env
+    google.add(timed_google_event("g1@google.com", "Important"))
+    run(env)
+    before = store.load_rows()
+    synology_before = dict(synology.resources)
+
+    google.update(google_id_for(google, "g1@google.com"), summary="Edited")
+    google.fail_group_uid = "g1@google.com"
+    with pytest.raises(RuntimeError, match="simulated Google batch fetch failure"):
+        run(env)
+    assert store.load_rows() == before
+    assert synology.resources == synology_before
+
+
+def test_successful_run_caches_synology_calendar(env):
+    google, synology, store = env
+    synology.calendar_name = "my calendar"
+    synology.calendar_href = "/cal/x/"
+    google.add(timed_google_event("g1@google.com", "Event"))
+
+    run(env)
+    assert store.get_synology_calendar_href("my calendar") == "/cal/x/"
+
+
+def test_dry_run_does_not_cache_synology_calendar(env):
+    google, synology, store = env
+    synology.calendar_name = "my calendar"
+    synology.calendar_href = "/cal/x/"
+    google.add(timed_google_event("g1@google.com", "Event"))
+
+    run(env, dry_run=True)
+    assert store.get_synology_calendar_href("my calendar") is None
 
 
 def test_dry_run_writes_nothing(env):

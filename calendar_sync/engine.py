@@ -20,6 +20,7 @@ Rules:
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from googleapiclient.errors import HttpError
@@ -175,8 +176,7 @@ class SyncEngine:
         tokens = self.store.get_tokens()
         google_token = None if full else tokens["google"]
         synology_token = None if full else tokens["synology"]
-        google_delta = self.google.fetch_changes(google_token)
-        synology_delta = self.synology.fetch_changes(synology_token)
+        google_delta, synology_delta = self._fetch_deltas(google_token, synology_token)
 
         google_view = self._build_google_view(google_delta)
         synology_view = self._build_synology_view(synology_delta)
@@ -199,8 +199,31 @@ class SyncEngine:
                 "The next run will retry. First error: " + self.stats.errors[0]
             )
         if not self.dry_run:
-            self.store.commit(self.new_rows, google_delta.sync_token, synology_delta.sync_token)
+            # Remember which calendar the configured name resolved to, so the
+            # next run can skip the CalDAV principal enumeration. Test fakes
+            # carry neither attribute; they simply do not update the cache.
+            href = getattr(self.synology, "calendar_href", None)
+            name = getattr(self.synology, "calendar_name", None)
+            self.store.commit(
+                self.new_rows,
+                google_delta.sync_token,
+                synology_delta.sync_token,
+                synology_calendar=(name, href) if name and href else None,
+            )
         return self.stats
+
+    def _fetch_deltas(
+        self, google_token: str | None, synology_token: str | None
+    ) -> tuple[GoogleDelta, SynologyDelta]:
+        """Fetch both sides concurrently; their HTTP stacks are independent."""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            google_future = pool.submit(self.google.fetch_changes, google_token)
+            synology_future = pool.submit(self.synology.fetch_changes, synology_token)
+            # Await Google first so a failure surfaces as it did when the two
+            # fetches ran serially (Google was always contacted first).
+            google_delta = google_future.result()
+            synology_delta = synology_future.result()
+        return google_delta, synology_delta
 
     # -- current-state views ---------------------------------------------
 
@@ -240,13 +263,15 @@ class SyncEngine:
             if uid in touched or row.google_hash is None:
                 continue
             view[uid] = _SideEvent(True, row.google_hash, row.google_id)
-        for uid in sorted(touched):
-            events = self.google.get_group_by_uid(uid)
-            group, master_id = _google_group(uid, events)
-            if group is None:
-                view[uid] = _ABSENT
-            else:
-                view[uid] = _SideEvent(True, group.content_hash(), master_id, group)
+        touched_uids = sorted(touched)
+        if touched_uids:
+            groups = self.google.get_groups_by_uids(touched_uids)
+            for uid in touched_uids:
+                group, master_id = _google_group(uid, groups[uid])
+                if group is None:
+                    view[uid] = _ABSENT
+                else:
+                    view[uid] = _SideEvent(True, group.content_hash(), master_id, group)
         return view
 
     def _uid_for_google_event(self, event: dict) -> str | None:

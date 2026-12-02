@@ -31,6 +31,9 @@ class FakeGoogleCalendar:
         self._clock = itertools.count(1)
         self.fail_imports = 0
         self.omit_icaluid_in_tombstones = False
+        self.batch_calls = 0
+        self.group_calls = 0
+        self.fail_group_uid: str | None = None
 
     # -- test helpers -----------------------------------------------------
 
@@ -110,7 +113,16 @@ class FakeGoogleCalendar:
         return GoogleDelta(events=events, sync_token=str(self._version), full=False)
 
     def get_group_by_uid(self, uid: str) -> list[dict]:
+        self.group_calls += 1
         return deepcopy(self.by_uid(uid))
+
+    def get_groups_by_uids(self, uids: list[str]) -> dict[str, list[dict]]:
+        self.batch_calls += 1
+        if self.fail_group_uid is not None and self.fail_group_uid in uids:
+            raise RuntimeError(
+                f"simulated Google batch fetch failure for {self.fail_group_uid}"
+            )
+        return {uid: deepcopy(self.by_uid(uid)) for uid in uids}
 
     def get_event(self, event_id: str) -> dict | None:
         event = self.events.get(event_id)

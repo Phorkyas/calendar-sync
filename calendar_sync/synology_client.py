@@ -8,7 +8,9 @@ token) when the server does not support sync tokens.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import caldav
 from caldav.lib.error import NotFoundError, UidConflictError
@@ -54,11 +56,27 @@ def _display_name(calendar) -> str:
 
 
 class SynologyCalendarClient:
-    def __init__(self, calendar):
+    def __init__(
+        self,
+        calendar,
+        *,
+        calendar_href: str | None = None,
+        calendar_name: str | None = None,
+        fallback: Callable[[], Any] | None = None,
+    ):
         self.calendar = calendar
+        # Canonical address of the calendar in use; committed to the store so
+        # later runs can skip the principal enumeration below.
+        self.calendar_href = calendar_href
+        self.calendar_name = calendar_name
+        # Re-enumerates the calendars; set only when the client was built from
+        # a cached href, so a stale cache can recover in fetch_changes.
+        self._fallback = fallback
 
     @classmethod
-    def from_config(cls, config: Config) -> "SynologyCalendarClient":
+    def from_config(
+        cls, config: Config, cached_href: str | None = None
+    ) -> "SynologyCalendarClient":
         client = caldav.DAVClient(
             url=config.synology_url,
             username=config.synology_username,
@@ -66,6 +84,26 @@ class SynologyCalendarClient:
             ssl_verify_cert=config.synology_verify_ssl,
             timeout=60,
         )
+        name = config.synology_calendar.strip().lower()
+        if cached_href:
+            # Both calls are local-only; the first request happens in
+            # fetch_changes, which re-enumerates if the cached href is stale.
+            return cls(
+                client.calendar(url=cached_href),
+                calendar_href=cached_href,
+                calendar_name=name,
+                fallback=lambda: cls._enumerate_calendar(config, client),
+            )
+        calendar = cls._enumerate_calendar(config, client)
+        return cls(
+            calendar,
+            calendar_href=_canonical_href(calendar.url),
+            calendar_name=name,
+        )
+
+    @staticmethod
+    def _enumerate_calendar(config: Config, client: caldav.DAVClient):
+        """Connect and pick the configured calendar by display name or href."""
         try:
             calendars = client.principal().calendars()
         except Exception as exc:
@@ -96,9 +134,22 @@ class SynologyCalendarClient:
                 f"Available calendars: {', '.join(available) or '(none)'}"
             )
         log.debug("Using Synology calendar %r", _canonical_href(selected.url))
-        return cls(selected)
+        return selected
 
     def fetch_changes(self, sync_token: str | None) -> SynologyDelta:
+        """List changed calendar objects, recovering from a stale cached href."""
+        if self._fallback is None:
+            return self._fetch_changes(sync_token)
+        try:
+            return self._fetch_changes(sync_token)
+        except SynologyError:
+            log.info("Cached Synology calendar address failed; re-discovering calendars")
+            self.calendar = self._fallback()
+            self.calendar_href = _canonical_href(self.calendar.url)
+            self._fallback = None
+            return self._fetch_changes(sync_token)
+
+    def _fetch_changes(self, sync_token: str | None) -> SynologyDelta:
         """List changed calendar objects since ``sync_token`` (or all if None)."""
         previous = sync_token
         try:
